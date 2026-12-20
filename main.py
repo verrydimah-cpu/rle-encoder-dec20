@@ -37,6 +37,11 @@ _TABLE = bytes(_TABLE)
 
 _NUMS = [str(_i).encode() for _i in range(256)]
 
+# Adaptive-path finish: length bytes 10..17 (translated to ':'..'A')
+# become their two-digit decimal form.  Prebuilt so the hot path
+# does no per-call bytes construction or table indexing.
+_REPL = [(bytes([0x30 + _v]), _NUMS[_v]) for _v in range(10, 18)]
+
 
 def _fixup(res, marker_int, start, data, marker_byte):
     """Replace each marker byte in ``res`` with the true run length.
@@ -48,12 +53,17 @@ def _fixup(res, marker_int, start, data, marker_byte):
     marker = marker_int.to_bytes(n, "little")
     parts = res.split(marker_byte)
     out = [parts[0]]
+    # Bind the per-run lookups once: this loop is the only Python
+    # work proportional to the number of long runs.
+    append = out.append
+    find = marker.find
+    nums = _NUMS
     pos = 0
     idx = 1
     if len(parts) < 201:
         # Few marked runs: measure each with a bounded lstrip.
         while True:
-            i = marker.find(b"\x01", pos)
+            i = find(b"\x01", pos)
             if i < 0:
                 break
             c = data[i:i + 1]
@@ -64,23 +74,23 @@ def _fixup(res, marker_int, start, data, marker_byte):
                 end = min(n, i + (end - i) * 16)
                 seg = data[i:end]
                 runlen = len(seg) - len(seg.lstrip(c))
-            out.append(_NUMS[runlen] if runlen < 256
-                       else str(runlen).encode())
-            out.append(parts[idx])
+            append(nums[runlen] if runlen < 256
+                   else str(runlen).encode())
+            append(parts[idx])
             idx += 1
             pos = i + runlen
     else:
         # Many marked runs: a run ends where the next run starts.
-        startb = start.to_bytes(n, "little")
+        start_find = start.to_bytes(n, "little").find
         while True:
-            i = marker.find(b"\x01", pos)
+            i = find(b"\x01", pos)
             if i < 0:
                 break
-            j = startb.find(b"\x01", i + 1)
+            j = start_find(b"\x01", i + 1)
             runlen = (j if j >= 0 else n) - i
-            out.append(_NUMS[runlen] if runlen < 256
-                       else str(runlen).encode())
-            out.append(parts[idx])
+            append(nums[runlen] if runlen < 256
+                   else str(runlen).encode())
+            append(parts[idx])
             idx += 1
             pos = i + runlen
     return b"".join(out)
@@ -119,12 +129,13 @@ def _encode(data, adaptive_ok=True):
             extra += cur
         # extra caps at 17; cur marks runs of length >= 18.
         marker_int = start & cur
-    # Expand start lanes 0/1 to 0x00/0xff (staged shifts never bleed
-    # into the next lane: high bits are still zero at each stage).
-    ff = start
-    ff |= ff << 1
-    ff |= ff << 2
-    ff |= ff << 4
+    # Expand start lanes 0/1 to 0x00/0xff: start holds only 0 or 1
+    # in each byte lane, so start * 255 puts digit 255 in exactly
+    # the start lanes (255 * 256**i fills lane i alone, and base-256
+    # digits below 256 never carry into a neighbour).  One
+    # small-int multiply replaces three shift/or passes over the
+    # whole bigint.
+    ff = start * 255
     out = bytearray(2 * n)
     out[::2] = (x & ff).to_bytes(n, "little")
     out[1::2] = ((extra + ones) & ff).to_bytes(n, "little")
@@ -132,8 +143,8 @@ def _encode(data, adaptive_ok=True):
     if adaptive:
         if b"C" in res:
             res = _fixup(res, marker_int, start, data, b"C")
-        for v in range(10, 18):
-            res = res.replace(bytes([0x30 + v]), _NUMS[v])
+        for marker_b, digits in _REPL:
+            res = res.replace(marker_b, digits)
     elif marker_int:
         res = _fixup(res, marker_int, start, data, b":")
     return res
